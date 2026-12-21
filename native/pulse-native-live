@@ -29,12 +29,38 @@ fi
 export WAYLAND_DISPLAY HYPRLAND_INSTANCE_SIGNATURE
 [[ -n $WAYLAND_DISPLAY ]] || { echo "pulse-native-live: no Wayland session yet" >&2; exit 1; }
 
+# Prefer hardware Vulkan ICDs when a render node and hardware ICD exist, avoiding software lavapipe/swiftshader mix-in.
+if [[ -z ${VK_DRIVER_FILES:-} && -z ${VK_ICD_FILENAMES:-} && -d /usr/share/vulkan/icd.d ]] && compgen -G '/dev/dri/renderD*' >/dev/null; then
+  hw_icds=()
+  for icd in /usr/share/vulkan/icd.d/*.json; do
+    [[ -f $icd ]] || continue
+    case "$(basename "$icd")" in
+      *lvp*|*swiftshader*) continue ;;
+    esac
+    hw_icds+=("$icd")
+  done
+  if (( ${#hw_icds[@]} > 0 )); then
+    export VK_DRIVER_FILES="$(IFS=:; echo "${hw_icds[*]}")"
+  fi
+fi
+
+hub=""
+wall=""
+cleanup() {
+  kill ${hub:+$hub} ${wall:+$wall} 2>/dev/null || true
+}
+stop_clean() {
+  cleanup
+  exit 0
+}
+trap cleanup EXIT
+trap stop_clean TERM INT HUP
+
 python3 "$engine" serve &
 hub=$!
-trap 'kill $hub 2>/dev/null' EXIT
 sleep 2   # the hub writes its token and opens its port first
 "$native" "$@" &
 wall=$!
 wait -n "$hub" "$wall"
-kill "$hub" "$wall" 2>/dev/null
+cleanup
 exit 1
