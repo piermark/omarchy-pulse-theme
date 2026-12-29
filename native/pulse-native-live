@@ -78,10 +78,13 @@ fi
 hub=""
 wall=""
 cleanup() {
+  # shellcheck disable=SC2317  # called by the EXIT and signal traps
   kill ${hub:+$hub} ${wall:+$wall} 2>/dev/null || true
 }
 stop_clean() {
+  # shellcheck disable=SC2317  # called by the TERM, INT and HUP traps
   cleanup
+  # shellcheck disable=SC2317  # called by the TERM, INT and HUP traps
   exit 0
 }
 trap cleanup EXIT
