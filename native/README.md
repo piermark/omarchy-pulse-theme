@@ -4,7 +4,7 @@ A parallel renderer for Omarchy Pulse. The web page stays the default (and is wh
 paints the same wallpaper natively on the GPU, with no browser underneath. It reads the same hub: the same
 `omarchy-pulse` service, the same token and the same `pulse.toml`.
 
-**Version 1.1.2.** New in 1.1, beyond the web page: what is down on the internet (the main AIs, X, the services
+**Version 1.1.3.** New in 1.1, beyond the web page: what is down on the internet (the main AIs, X, the services
 the internet stands on, your own line), your AI agents answer a click (their card, their window), Pip (a creature
 that lives on your wallpaper and whose needs are your machine's), four new worlds (`station`, `abyss`, `racks`,
 `moonbase`) and Mars on its own clock. See [New in 1.1](#new-in-11).
@@ -256,6 +256,11 @@ From the same state the web page reads:
 
 ## Changes
 
+- **1.1.3**: when a hardware GPU is present, `pulse-native-live` leaves out the software Vulkan drivers (lavapipe
+  and SwiftShader) for `pulse-native`; software-only machines and the user's own Vulkan driver settings are unchanged.
+  On SIGTERM, SIGINT and SIGHUP it stops both the hub and `pulse-native` and exits cleanly.
+  Thanks to micro23 (https://github.com/micro23) for the profiling and the patches in
+  [#44](https://github.com/piermark/omarchy-pulse-theme/issues/44).
 - **1.1.2**: once Pulse knows the release key, `pulse-native-get` requires the signature: a release without
   `SHA256SUMS.sig`, with a bad signature, or a missing `ssh-keygen` stops before anything from the archive runs, and
   "latest" is the newest signed release (#43, thanks @lacion). Without the key nothing changes: SHA256 only, now said
