@@ -101,7 +101,7 @@ import zlib
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
-VERSION = "1.8.0"
+VERSION = "1.8.1"
 HOME = Path.home()
 CONF_DIR = Path(os.environ.get("XDG_CONFIG_HOME", HOME / ".config")) / "omarchy-pulse"
 CONF = CONF_DIR / "pulse.toml"
@@ -502,10 +502,7 @@ class Hub:
             self.gen += 1
             gen = self.gen
             for p in self.procs:
-                try:
-                    p.terminate()
-                except Exception:   # noqa: BLE001
-                    pass
+                self.stop_group(p)
             self.procs = []
             keep = BUILTIN_IDS
             names = {str(s.get("name", "")) for s in cfg.get("source", []) if isinstance(s, dict)}
@@ -3069,6 +3066,68 @@ class Hub:
     def alive(self, gen: int) -> bool:
         return gen == self.gen
 
+    @staticmethod
+    def stop_group(p, sig: int = signal.SIGTERM) -> None:
+        """Stop a source process and everything it started: streams and commands run in their own session, so a
+        shell's children (a pipeline, a sleep, a tool) go away with it instead of staying behind."""
+        try:
+            os.killpg(p.pid, sig)
+        except (ProcessLookupError, PermissionError, OSError):
+            try:
+                p.send_signal(sig)
+            except Exception:   # noqa: BLE001
+                pass
+
+    @staticmethod
+    def forget_proc(self_procs_lock, procs: list, p) -> None:
+        with self_procs_lock:
+            if p in procs:
+                procs.remove(p)
+        for pipe in (p.stdout, p.stderr, p.stdin):
+            if pipe is not None:
+                try:
+                    pipe.close()
+                except Exception:   # noqa: BLE001
+                    pass
+
+    @staticmethod
+    def drain_stderr(p) -> list:
+        """Read a child's stderr as it comes, in its own thread: a stream that writes a lot there would otherwise
+        fill the pipe (64 KB) and block, and its output on stdout would stop."""
+        buf: list = []
+
+        def run() -> None:
+            try:
+                while True:
+                    chunk = p.stderr.read1(4096) if hasattr(p.stderr, "read1") else p.stderr.read(4096)
+                    if not chunk:
+                        break
+                    buf.append(chunk)
+                    if sum(len(c) for c in buf) > 16000:
+                        buf[:] = [b"".join(buf)[-8000:]]
+            except Exception:   # noqa: BLE001
+                pass
+        if p.stderr is not None:
+            threading.Thread(target=run, daemon=True).start()
+        return buf
+
+    def run_command(self, src: dict):
+        """A source's command, like subprocess.run(capture_output=True, timeout=...), but on timeout the whole
+        process group is stopped, not only the shell: what the command started does not stay behind."""
+        timeout = float(src.get("timeout", 60))
+        p = subprocess.Popen(["bash", "-c", src["command"]], stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                             env=self.src_env(), start_new_session=True)
+        try:
+            out, err = p.communicate(timeout=timeout)
+        except subprocess.TimeoutExpired:
+            self.stop_group(p, signal.SIGKILL)
+            try:
+                p.communicate(timeout=2)
+            except Exception:   # noqa: BLE001
+                pass
+            raise
+        return subprocess.CompletedProcess(p.args, p.returncode, out, err)
+
     def run_source(self, src: dict, gen: int) -> None:
         name = src["name"]
         every = max(1.0, float(src.get("every", 30)))
@@ -3088,8 +3147,7 @@ class Hub:
         while self.alive(gen):
             try:
                 if "command" in src:
-                    r = subprocess.run(["bash", "-c", src["command"]], capture_output=True, timeout=float(src.get("timeout", 60)),
-                                       env=self.src_env())
+                    r = self.run_command(src)
                     if r.returncode != 0 and not r.stdout.strip():
                         raise RuntimeError((r.stderr.decode(errors="replace").strip() or f"exit {r.returncode}")[-200:])
                     if self.alive(gen):
@@ -3155,6 +3213,7 @@ class Hub:
                                      env=self.src_env(), start_new_session=True)
                 with self.lock:
                     self.procs.append(p)
+                errbuf = self.drain_stderr(p)
                 acc = []
                 for line in p.stdout:
                     if not self.alive(gen):
@@ -3169,8 +3228,15 @@ class Hub:
                     else:
                         self.apply(src, s)
                     backoff = 3
-                p.wait(timeout=2)
-                err = p.stderr.read().decode(errors="replace").strip()[-200:] if p.stderr else ""
+                try:
+                    p.wait(timeout=2)
+                except subprocess.TimeoutExpired:
+                    self.stop_group(p, signal.SIGKILL)
+                if not self.alive(gen):
+                    self.stop_group(p)   # the config changed while it ran: its children stop too
+                time.sleep(0.05)
+                err = b"".join(errbuf).decode(errors="replace").strip()[-200:]
+                self.forget_proc(self.lock, self.procs, p)
                 if self.alive(gen):
                     self.widget_error(src["name"], err or f"stream ended (exit {p.returncode})")
             except Exception as e:   # noqa: BLE001
@@ -3199,6 +3265,7 @@ class Hub:
                 p = subprocess.Popen(args, stdout=subprocess.PIPE, stderr=subprocess.PIPE, start_new_session=True)
                 with self.lock:
                     self.procs.append(p)
+                errbuf = self.drain_stderr(p)
                 buf = b""
                 while self.alive(gen):
                     chunk = p.stdout.read1(65536) if hasattr(p.stdout, "read1") else p.stdout.read(65536)
@@ -3215,8 +3282,14 @@ class Hub:
                         backoff = 3
                     if len(buf) > 4_000_000:
                         buf = b""
-                p.kill()
-                err = p.stderr.read().decode(errors="replace").strip()[-160:]
+                self.stop_group(p, signal.SIGKILL)
+                try:
+                    p.wait(timeout=2)
+                except subprocess.TimeoutExpired:
+                    pass
+                time.sleep(0.05)
+                err = b"".join(errbuf).decode(errors="replace").strip()[-160:]
+                self.forget_proc(self.lock, self.procs, p)
                 if self.alive(gen):
                     if src["name"] not in self.widgets:
                         self.set_widget(src["name"], **self.src_fields(src), type="image", data={})
@@ -8192,16 +8265,25 @@ HOOK_EVENTS = {
 HOOK_AGENTS = ("claude", "codex", "grok", "hermes", "gemini", "copilot", "opencode", "pi")
 
 
-def agent_group(cwd: str) -> str:
-    """Agents working in the same repo (or folder) share a group: a short hash, never the path."""
-    top = cwd
+def agent_top(cwd: str) -> str:
+    """The repo (or worktree) an agent works in, or its folder outside git."""
     try:
         r = subprocess.run(["git", "-C", cwd, "rev-parse", "--show-toplevel"], capture_output=True, text=True, timeout=1)
         if r.returncode == 0 and r.stdout.strip():
-            top = r.stdout.strip()
+            return r.stdout.strip()
     except (OSError, subprocess.SubprocessError):
         pass
-    return hashlib.sha1(os.path.realpath(top).encode()).hexdigest()[:8]
+    return cwd
+
+
+def agent_group(cwd: str, top: str = "") -> str:
+    """Agents working in the same repo (or folder) share a group: a short hash, never the path."""
+    return hashlib.sha1(os.path.realpath(top or agent_top(cwd)).encode()).hexdigest()[:8]
+
+
+def agent_name(kind: str, top: str) -> str:
+    """One drone per agent and repo: named by the repo, so a `cd` into a subfolder does not start another drone."""
+    return f"{kind} · {Path(top).name}"[:32]
 
 
 def agent_hook(kind: str, args: list) -> None:
@@ -8214,8 +8296,9 @@ def agent_hook(kind: str, args: list) -> None:
         data = json.loads(args[-1])
         if data.get("type") == "agent-turn-complete":
             cwd = data.get("cwd") or os.getcwd()
-            quiet_client("/api/agent/" + urllib.parse.quote(f"codex · {Path(cwd).name}"[:32]) + "?" +
-                         urllib.parse.urlencode({"state": "done", "text": "turn complete", "group": agent_group(cwd)}))
+            top = agent_top(cwd)
+            quiet_client("/api/agent/" + urllib.parse.quote(agent_name("codex", top)) + "?" +
+                         urllib.parse.urlencode({"state": "done", "text": "turn complete", "group": agent_group(cwd, top)}))
         return
     raw = sys.stdin.read() if not sys.stdin.isatty() else ""
     data = json.loads(raw or "{}")
@@ -8229,10 +8312,11 @@ def agent_hook(kind: str, args: list) -> None:
         return
     if text is None:
         text = TOOL_WORDS.get(tool, TOOL_WORDS.get(tool.lower(), tool[:24] or "working"))
-    q = {"state": state, "text": text, "group": agent_group(cwd)}
+    top = agent_top(cwd)
+    q = {"state": state, "text": text, "group": agent_group(cwd, top)}
     if kind in ("hermes", "pi") and state == "done":
         q["settle"] = "5"   # they call the model again after a tool: it is done only if nothing follows
-    quiet_client("/api/agent/" + urllib.parse.quote(f"{kind} · {Path(cwd).name}"[:32]) + "?" + urllib.parse.urlencode(q))
+    quiet_client("/api/agent/" + urllib.parse.quote(agent_name(kind, top)) + "?" + urllib.parse.urlencode(q))
 
 
 def main(argv: list[str]) -> int:
