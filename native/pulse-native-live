@@ -29,12 +29,76 @@ fi
 export WAYLAND_DISPLAY HYPRLAND_INSTANCE_SIGNATURE
 [[ -n $WAYLAND_DISPLAY ]] || { echo "pulse-native-live: no Wayland session yet" >&2; exit 1; }
 
+# Prefer hardware Vulkan ICDs when a render node and both hardware and software ICDs exist. Leave the loader alone
+# when the user chose drivers, or when there is no software driver to exclude.
+vk_native_drivers=""
+if [[ -z ${VK_DRIVER_FILES:-} && -z ${VK_ICD_FILENAMES:-} && -z ${VK_ADD_DRIVER_FILES:-} &&
+      -z ${VK_LOADER_DRIVERS_SELECT:-} && -z ${VK_LOADER_DRIVERS_DISABLE:-} ]] && compgen -G '/dev/dri/renderD*' >/dev/null; then
+  icd_dirs=("${XDG_CONFIG_HOME:-$HOME/.config}/vulkan/icd.d")
+  rest="${XDG_CONFIG_DIRS:-/etc/xdg}:"
+  while [[ -n $rest ]]; do
+    dir=${rest%%:*}; rest=${rest#*:}
+    [[ -n $dir ]] && icd_dirs+=("$dir/vulkan/icd.d")
+  done
+  icd_dirs+=(/etc/vulkan/icd.d "${XDG_DATA_HOME:-$HOME/.local/share}/vulkan/icd.d")
+  rest="${XDG_DATA_DIRS:-/usr/local/share:/usr/share}:"
+  while [[ -n $rest ]]; do
+    dir=${rest%%:*}; rest=${rest#*:}
+    [[ -n $dir ]] && icd_dirs+=("$dir/vulkan/icd.d")
+  done
+  icd_dirs+=(/usr/share/vulkan/icd.d)
+  hw_icds=()
+  software_icds=0
+  seen_dirs=()
+  for dir in "${icd_dirs[@]}"; do
+    duplicate=0
+    for seen in "${seen_dirs[@]}"; do
+      [[ $seen == "$dir" ]] && duplicate=1
+    done
+    (( duplicate )) && continue
+    seen_dirs+=("$dir")
+    [[ -d $dir ]] || continue
+    [[ $dir == /* ]] || { hw_icds=(); software_icds=0; break; }
+    for icd in "$dir"/*.json; do
+      [[ -f $icd ]] || continue
+      case "${icd##*/}" in
+        *lvp*|*swiftshader*) software_icds=1; continue ;;
+      esac
+      hw_icds+=("$icd")
+    done
+  done
+  if (( software_icds && ${#hw_icds[@]} > 0 )); then
+    for icd in "${hw_icds[@]}"; do
+      if [[ $icd == *:* ]]; then vk_native_drivers=""; break; fi
+      vk_native_drivers+="${vk_native_drivers:+:}$icd"
+    done
+  fi
+fi
+
+hub=""
+wall=""
+cleanup() {
+  # shellcheck disable=SC2317  # called by the EXIT and signal traps
+  kill ${hub:+$hub} ${wall:+$wall} 2>/dev/null || true
+}
+stop_clean() {
+  # shellcheck disable=SC2317  # called by the TERM, INT and HUP traps
+  cleanup
+  # shellcheck disable=SC2317  # called by the TERM, INT and HUP traps
+  exit 0
+}
+trap cleanup EXIT
+trap stop_clean TERM INT HUP
+
 python3 "$engine" serve &
 hub=$!
-trap 'kill $hub 2>/dev/null' EXIT
 sleep 2   # the hub writes its token and opens its port first
-"$native" "$@" &
+if [[ -n $vk_native_drivers ]]; then
+  VK_DRIVER_FILES="$vk_native_drivers" "$native" "$@" &
+else
+  "$native" "$@" &
+fi
 wall=$!
 wait -n "$hub" "$wall"
-kill "$hub" "$wall" 2>/dev/null
+cleanup
 exit 1
