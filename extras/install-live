@@ -16,6 +16,21 @@ unit="$unit_dir/omarchy-pulse.service"
 desktop="$HOME/.config/autostart/omarchy-pulse.desktop"
 cfg_dir="$HOME/.config/omarchy-pulse"
 conf="$cfg_dir/live.conf"
+# Python interpreter that can import the system GI bindings (see pulse-live: mise/pyenv/asdf shims may shadow python3)
+pulse_python() {
+  local py
+  for py in "${OMARCHY_PULSE_PYTHON:-}" "$(command -v python3 2>/dev/null)" /usr/bin/python3 /usr/local/bin/python3; do
+    [[ -n $py && -x $py ]] || continue
+    "$py" -c 'import gi' 2>/dev/null && { printf '%s\n' "$py"; return 0; }
+  done
+  if [[ -x /usr/bin/python3 ]]; then printf '%s\n' /usr/bin/python3
+  else command -v python3 2>/dev/null || printf '%s\n' python3
+  fi
+}
+python_diag() {
+  local p3; p3="$(command -v python3 2>/dev/null || echo none)"
+  echo "python3 -> $p3 ($("$p3" --version 2>&1 || true))" >&2
+}
 
 if [[ ${1:-} == --remove ]]; then
   systemctl --user stop omarchy-pulse.service 2>/dev/null || true
@@ -33,9 +48,13 @@ case "${1:-}" in
 esac
 
 need=()
-python3 -c "import gi" 2>/dev/null || need+=(python-gobject)
-python3 -c "import gi; gi.require_version('GtkLayerShell','0.1')" 2>/dev/null || need+=(gtk-layer-shell)
-python3 -c "import gi; gi.require_version('WebKit2','4.1')" 2>/dev/null || need+=(webkit2gtk-4.1)
+python_bin="$(pulse_python)"
+if ! "$python_bin" -c "import gi" 2>/dev/null; then
+  echo "No GI bindings in $python_bin ($("$python_bin" --version 2>&1 || true)); $(python_diag)" >&2
+  need+=(python-gobject)
+fi
+"$python_bin" -c "import gi; gi.require_version('GtkLayerShell','0.1')" 2>/dev/null || { need+=(gtk-layer-shell); python_diag; }
+"$python_bin" -c "import gi; gi.require_version('WebKit2','4.1')" 2>/dev/null || { need+=(webkit2gtk-4.1); python_diag; }
 command -v ffmpeg >/dev/null || need+=(ffmpeg)
 command -v playerctl >/dev/null || need+=(playerctl)
 if ((${#need[@]})); then

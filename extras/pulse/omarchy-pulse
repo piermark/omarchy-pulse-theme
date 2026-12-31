@@ -177,6 +177,48 @@ channels = mono
 """
 
 
+def python_candidates() -> list[str]:
+    """Interpreters to try for the GI bindings, most specific first (env override, python3 on PATH, system)."""
+    out = []
+    env = os.environ.get("OMARCHY_PULSE_PYTHON", "").strip()
+    if env:
+        out.append(env)
+    which = shutil.which("python3")
+    if which:
+        out.append(which)
+    out.extend(["/usr/bin/python3", "/usr/local/bin/python3"])
+    seen = set()
+    return [p for p in out if p and not (p in seen or seen.add(p))]
+
+
+def python_with_gi(candidates: list[str] | None = None) -> str:
+    """First interpreter that can `import gi` (system bindings); else /usr/bin/python3, else python3."""
+    for py in (candidates if candidates is not None else python_candidates()):
+        if not (os.path.isfile(py) and os.access(py, os.X_OK)):
+            continue
+        try:
+            r = subprocess.run([py, "-c", "import gi"], capture_output=True, timeout=10)
+        except (OSError, subprocess.SubprocessError):
+            continue
+        if r.returncode == 0:
+            return py
+    return "/usr/bin/python3" if os.access("/usr/bin/python3", os.X_OK) else (shutil.which("python3") or sys.executable)
+
+
+def python_version(py: str) -> str:
+    try:
+        r = subprocess.run([py, "--version"], capture_output=True, text=True, timeout=10)
+        return (r.stdout or r.stderr).strip() or "unknown"
+    except (OSError, subprocess.SubprocessError):
+        return "unknown"
+
+
+def python3_diag() -> str:
+    """Text for dependency errors: what `python3` on PATH resolves to, and its version."""
+    p3 = shutil.which("python3") or "none"
+    return f"python3 -> {p3} ({python_version(p3) if p3 != 'none' else 'none'})"
+
+
 def log(msg: str) -> None:
     print(time.strftime("%H:%M:%S"), msg, flush=True)
 
@@ -7476,7 +7518,7 @@ def run_wall(url: str, gpu: str = "auto", dmabuf: str = "auto", prefer: str = "a
             gi.require_version("WebKit2", "4.0")
         from gi.repository import Gdk, GLib, Gtk, GtkLayerShell, WebKit2
     except Exception as e:   # noqa: BLE001
-        log(f"missing dependencies ({e}): run extras/install-live again")
+        log(f"missing dependencies ({e}) with {sys.executable}; {python3_diag()}: run extras/install-live again")
         return 77
     if not GtkLayerShell.is_supported():
         log("this session does not support the layer shell (not Wayland/Hyprland?)")
@@ -8678,11 +8720,16 @@ def main(argv: list[str]) -> int:
     if cmd == "doctor":
         ok = True
         print(f"Omarchy Pulse {VERSION}")
+        probe_py = python_with_gi()
+        gis_ok = True
         for mod, pkg in (("Gtk 3.0", "gtk3"), ("GtkLayerShell 0.1", "gtk-layer-shell"), ("WebKit2 4.1", "webkit2gtk-4.1")):
-            r = subprocess.run([sys.executable, "-c", f"import gi; gi.require_version('{mod.split()[0]}', '{mod.split()[1]}');"
+            r = subprocess.run([probe_py, "-c", f"import gi; gi.require_version('{mod.split()[0]}', '{mod.split()[1]}');"
                                 f"from gi.repository import {mod.split()[0]}"], capture_output=True)
             print(("  ok   " if r.returncode == 0 else "  MISS ") + f"{mod:20} ({pkg})")
             ok &= r.returncode == 0
+            gis_ok &= r.returncode == 0
+        if not gis_ok:
+            print(f"  python: {probe_py} ({python_version(probe_py)}); {python3_diag()}")
         for tool, why in (("ffmpeg", "cameras"), ("playerctl", "now playing"), ("cava", "the scene dances with music"),
                           ("gh", "GitHub notifications"), ("fping", "finds every device on your network"),
                           ("piper-tts", "the voice (or espeak-ng)"), ("espeak-ng", "a simpler voice"),
